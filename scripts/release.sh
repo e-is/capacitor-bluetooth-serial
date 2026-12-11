@@ -17,8 +17,13 @@
 #  --dry-run   : build and run 'npm publish --dry-run' only (no git change, no GitHub release)
 #
 # Environment (can be set in '.local/env.sh'):
-#  - NPM_TOKEN    : npm auth token (optional if already logged in, with 'npm login')
-#  - GITHUB_TOKEN : GitHub token, to create the GitHub release (skipped if not set)
+#  - NPM_TOKEN    : npm auth token (optional: if not logged in, 'npm login' is run interactively)
+#  - GITHUB_TOKEN : GitHub token, to create the GitHub release (skipped if not set; requires 'jq' and 'curl')
+#
+# Requirements: Node.js version of 'engines.node' in package.json (e.g. '>=22.0.0'), if set.
+#
+# On failure before the npm publish, the files changed by the release are restored (the release can be run again).
+# On failure after the npm publish, the remaining steps are printed (to be done manually).
 
 # Get to the root project
 if [[ "_" == "_${PROJECT_DIR}" ]]; then
@@ -32,6 +37,25 @@ cd "${PROJECT_DIR}" || exit 1
 if [[ -f "${PROJECT_DIR}/.local/env.sh" ]]; then
   echo "Loading environment variables from: '.local/env.sh'"
   source "${PROJECT_DIR}/.local/env.sh" || exit 1
+fi
+
+# Check the Node.js version, against 'engines.node' in package.json (only the '>=x.y.z' form is supported)
+node_version=$(node -v 2>/dev/null | sed 's/^v//')
+if [[ -z "$node_version" ]]; then
+  echo ">> Unable to detect the Node.js version. Is 'node' in your PATH?"
+  exit 1
+fi
+node_engine=$(node -p "(require('./package.json').engines || {}).node || ''") || exit 1
+node_engine_regex='^>=[[:space:]]*([0-9]+(\.[0-9]+)*)$'
+if [[ $node_engine =~ $node_engine_regex ]]; then
+  node_required="${BASH_REMATCH[1]}"
+  if [[ "$(printf '%s\n%s\n' "$node_required" "$node_version" | sort -V | head -n 1)" != "$node_required" ]]; then
+    echo ">> Node.js $node_engine is required (found: $node_version, from $(command -v node))"
+    echo ">> Check your PATH (e.g. in '.local/env.sh') is not shadowing your active Node.js version"
+    exit 1
+  fi
+elif [[ -n "$node_engine" ]]; then
+  echo "WARNING: Node.js version not checked: unsupported 'engines.node' format ('$node_engine')"
 fi
 
 GITHUB_REPO="e-is/capacitor-bluetooth-serial"
@@ -143,12 +167,44 @@ fi
 if [[ -n "$NPM_TOKEN" ]]; then
   npm set //registry.npmjs.org/:_authToken "${NPM_TOKEN}" || exit 1
 fi
+# Not logged in: run 'npm login' (interactive terminal only)
 if ! npm whoami >/dev/null 2>&1; then
-  echo ">> Not logged in to npm. Run 'npm login', or set NPM_TOKEN (e.g. in '.local/env.sh')"
-  exit 1
+  if [[ -t 0 ]]; then
+    echo "Not logged in to npm: running 'npm login'..."
+    npm login || exit 1
+  fi
+  if ! npm whoami >/dev/null 2>&1; then
+    echo ">> Not logged in to npm. Run 'npm login', or set NPM_TOKEN (e.g. in '.local/env.sh')"
+    exit 1
+  fi
 fi
-if [[ -z "$GITHUB_TOKEN" && $dry_run -eq 0 ]]; then
-  echo "WARNING: GITHUB_TOKEN not set: the GitHub release will NOT be created"
+echo "- npm user: $(npm whoami)"
+
+# GitHub: check the tools and the token now (the GitHub release is created at the very end, after the npm publish)
+if [[ $dry_run -eq 0 ]]; then
+  if [[ -z "$GITHUB_TOKEN" ]]; then
+    echo "WARNING: GITHUB_TOKEN not set: the GitHub release will NOT be created"
+  else
+    for cmd in jq curl; do
+      if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo ">> '$cmd' is required to create the GitHub release. Install it, or unset GITHUB_TOKEN"
+        exit 1
+      fi
+    done
+    response=$(curl -s -w '\n%{http_code}' \
+      -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${GITHUB_REPO}")
+    http_code="${response##*$'\n'}"
+    if [[ "$http_code" != "200" ]]; then
+      echo ">> GITHUB_TOKEN is invalid, expired, or has no access to '${GITHUB_REPO}' (HTTP $http_code)"
+      exit 1
+    fi
+    if [[ "$(jq -r '.permissions.push' <<< "${response%$'\n'*}" 2>/dev/null)" == "false" ]]; then
+      echo ">> GITHUB_TOKEN has no write access to '${GITHUB_REPO}' (required to create the GitHub release)"
+      exit 1
+    fi
+  fi
 fi
 
 echo "----------------------------------"
@@ -164,19 +220,87 @@ if [[ $skip_confirm -eq 0 ]]; then
   [[ ! "$response" =~ ^(yes|y|Y)$ ]] && exit 1
 fi
 
+# Release stage, used on exit:
+#  - build       : files are being changed (restored on failure)
+#  - published   : published on npm, with the 'cap<major>' (or pre-release) dist-tag
+#  - dist-tagged : also tagged 'latest' on npm (if needed)
+#  - pushed      : git commit and tag pushed
+#  - merged      : merged into master (if needed)
+stage="check"
+backup_dir=""
+
+# Restore the files changed by the release (package files: as they were before, with the changes made by hand, if any)
+restore_files() {
+  git checkout -- README.md dist || return 1
+  git clean -fdq -- dist || return 1
+  cp "$backup_dir/package.json" "$backup_dir/package-lock.json" . || return 1
+}
+
+# Print the remaining steps, when the release failed after the npm publish
+print_remaining_steps() {
+  echo "----------------------------------"
+  echo ">> Version $version is published on npm, but the release is not finished"
+  echo ">> (a new run would stop with 'already published'). Remaining steps (skip those already done):"
+  if [[ "$stage" == "published" && "$set_latest" == "true" ]]; then
+    echo "  npm dist-tag add $package@$version latest"
+  fi
+  if [[ "$stage" == "published" || "$stage" == "dist-tagged" ]]; then
+    echo "  git add -A -- package.json package-lock.json README.md dist"
+    echo "  git commit -m \"Release $version\""
+    echo "  git tag -a $version -m \"$release_description\""
+    echo "  git push --atomic origin $branch_origin refs/tags/$version"
+  fi
+  if [[ "$stage" != "merged" && "$prerelease" == "false" && "$branch_origin" == "$DEVELOP_BRANCH" ]]; then
+    echo "  git checkout master && git pull --ff-only origin master"
+    echo "  git merge --no-ff --no-edit -m \"Release $version\" $version && git push origin master"
+    echo "  git checkout $branch_origin"
+  fi
+  echo "  Create the GitHub release from the tag '$version':"
+  echo "  https://github.com/${GITHUB_REPO}/releases/new?tag=${version}"
+  echo "----------------------------------"
+}
+
+on_exit() {
+  local status=$?
+  if [[ $status -ne 0 ]]; then
+    case "$stage" in
+      build)
+        echo ">> Release failed: restoring the files changed by the release..."
+        restore_files || echo ">> Restore failed: run 'git checkout -- README.md dist' and check package.json"
+        ;;
+      published|dist-tagged|pushed|merged)
+        print_remaining_steps
+        ;;
+    esac
+  fi
+  [[ -n "$backup_dir" ]] && rm -rf "$backup_dir"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+echo "----------------------------------"
+echo "- Install dependencies..."
+echo "----------------------------------"
+# Before any change: fails if package.json and package-lock.json are not in sync
+if ! npm ci; then
+  echo ">> 'npm ci' failed. If package.json and package-lock.json are not in sync,"
+  echo ">> run 'npm install', then commit package-lock.json"
+  exit 1
+fi
+
 echo "----------------------------------"
 echo "- Update version..."
 echo "----------------------------------"
-# Keep a copy of the package files (restored after a dry run, with the changes made by hand, if any)
+# Keep a copy of the package files (restored after a dry run or a failure, with the changes made by hand, if any)
 backup_dir=$(mktemp -d) || exit 1
 cp package.json package-lock.json "$backup_dir/" || exit 1
+stage="build"
 # Also when the version is already set by hand: keep package-lock.json in sync
 npm version "$version" --no-git-tag-version --allow-same-version || exit 1
 
 echo "----------------------------------"
 echo "- Build..."
 echo "----------------------------------"
-npm ci || exit 1
 npm run build || exit 1
 npm test || exit 1
 
@@ -185,26 +309,25 @@ echo "- Publish to npm..."
 echo "----------------------------------"
 # --ignore-scripts: the build has already been done above (skip 'prepublishOnly')
 npm publish --access public --ignore-scripts $npm_options || exit 1
-if [[ "$set_latest" == "true" && $dry_run -eq 0 ]]; then
-  npm dist-tag add "$package@$version" latest || exit 1
-fi
 
 if [[ $dry_run -eq 1 ]]; then
   echo "----------------------------------"
   echo "- Dry run OK. Restoring files..."
   echo "----------------------------------"
-  git checkout -- README.md dist || exit 1
-  git clean -fdq -- dist || exit 1
-  cp "$backup_dir/package.json" "$backup_dir/package-lock.json" . || exit 1
-  rm -rf "$backup_dir"
+  restore_files || exit 1
   exit 0
 fi
+
+stage="published"
+if [[ "$set_latest" == "true" ]]; then
+  npm dist-tag add "$package@$version" latest || exit 1
+fi
+stage="dist-tagged"
 
 echo "----------------------------------"
 echo "- Git commit, tag and push..."
 echo "----------------------------------"
 # Add the release files explicitly (never 'git commit -a': '.local/env.sh' holds secrets)
-rm -rf "$backup_dir"
 git add -A -- package.json package-lock.json README.md dist || exit 1
 if git diff --cached --quiet; then
   # E.g. the version was already committed by hand, and the build gives the same files
@@ -216,6 +339,7 @@ git tag -a "$version" -m "$release_description" || exit 1
 
 # Push the branch and the tag together (atomic: both or none), before anything else
 git push --atomic origin "$branch_origin" "refs/tags/$version" || exit 1
+stage="pushed"
 
 # Merge into master (stable versions released from develop only, never from a maintenance branch 'v<major>.x')
 if [[ "$prerelease" == "false" && "$branch_origin" == "$DEVELOP_BRANCH" ]]; then
@@ -226,7 +350,6 @@ if [[ "$prerelease" == "false" && "$branch_origin" == "$DEVELOP_BRANCH" ]]; then
   if [[ -n "$overwritten" ]]; then
     echo ">> Cannot checkout 'master': these local (ignored) files are tracked on 'master', and would be overwritten:"
     echo "$overwritten"
-    echo ">> Release $version is published and pushed: merge '$version' into 'master' manually"
     exit 1
   fi
   git checkout master || exit 1
@@ -235,6 +358,7 @@ if [[ "$prerelease" == "false" && "$branch_origin" == "$DEVELOP_BRANCH" ]]; then
   git push origin master || exit 1
   git checkout "$branch_origin" || exit 1
 fi
+stage="merged"
 
 if [[ -n "$GITHUB_TOKEN" ]]; then
   echo "----------------------------------"
@@ -252,7 +376,6 @@ if [[ -n "$GITHUB_TOKEN" ]]; then
     echo ">> Failed to create the GitHub release (HTTP $http_code):"
     jq -r '.message // .' /tmp/github-release-$$.json 2>/dev/null
     rm -f /tmp/github-release-$$.json
-    echo ">> npm and git are done: create the GitHub release manually, from the tag '$version'"
     exit 1
   fi
   echo "GitHub release: $(jq -r '.html_url' /tmp/github-release-$$.json)"
