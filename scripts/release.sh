@@ -17,7 +17,7 @@
 #  --dry-run   : build and run 'npm publish --dry-run' only (no git change, no GitHub release)
 #
 # Environment (can be set in '.local/env.sh'):
-#  - NPM_TOKEN    : npm auth token (optional if already logged in, with 'npm login')
+#  - NPM_TOKEN    : npm auth token (optional: if not logged in, 'npm login' is run interactively)
 #  - GITHUB_TOKEN : GitHub token, to create the GitHub release (skipped if not set)
 
 # Get to the root project
@@ -143,10 +143,18 @@ fi
 if [[ -n "$NPM_TOKEN" ]]; then
   npm set //registry.npmjs.org/:_authToken "${NPM_TOKEN}" || exit 1
 fi
+# Not logged in: run 'npm login' (interactive terminal only)
 if ! npm whoami >/dev/null 2>&1; then
-  echo ">> Not logged in to npm. Run 'npm login', or set NPM_TOKEN (e.g. in '.local/env.sh')"
-  exit 1
+  if [[ -t 0 ]]; then
+    echo "Not logged in to npm: running 'npm login'..."
+    npm login || exit 1
+  fi
+  if ! npm whoami >/dev/null 2>&1; then
+    echo ">> Not logged in to npm. Run 'npm login', or set NPM_TOKEN (e.g. in '.local/env.sh')"
+    exit 1
+  fi
 fi
+echo "- npm user: $(npm whoami)"
 if [[ -z "$GITHUB_TOKEN" && $dry_run -eq 0 ]]; then
   echo "WARNING: GITHUB_TOKEN not set: the GitHub release will NOT be created"
 fi
