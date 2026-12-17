@@ -8,7 +8,7 @@ Supported platforms
 
 - [x] Web (Chromium desktop, Electron) - using the [Web Serial API](https://developer.mozilla.org/docs/Web/API/Web_Serial_API) (since 6.1.0)
 - [x] Android
-- [ ] iOS
+- [x] iOS
 
 Supported Capacitor versions (the plugin major version follows the Capacitor major version):
 - Capacitor 9 : use version 9.x (`npm install @e-is/capacitor-bluetooth-serial@cap9`)
