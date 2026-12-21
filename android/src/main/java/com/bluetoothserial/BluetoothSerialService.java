@@ -242,7 +242,7 @@ public class BluetoothSerialService {
         private String notificationDelimiter;
         private final StringBuffer readBuffer;
         private Consumer<String> notificationCallback;
-        private ConnectionStatus status;
+        private volatile ConnectionStatus status;
 
         @SuppressLint("MissingPermission")
         public BluetoothConnection(BluetoothDevice device, boolean secure, BluetoothSerialPlugin plugin) {
@@ -298,18 +298,16 @@ public class BluetoothSerialService {
             byte[] bytesBuffer = new byte[1024];
 
             // Keep listening to the InputStream while connected
-            while (true) {
-                if (status == ConnectionStatus.CONNECTED) {
-                    try {
-                        // Read from the InputStream
-                        int length = socketInputStream.read(bytesBuffer);
-                        String data = new String(bytesBuffer, 0, length);
-                        appendToBuffer(data);
-                    } catch (IOException e) {
-                        Log.e(TAG, "disconnected", e);
-                        disconnect();
-                        break;
-                    }
+            while (status == ConnectionStatus.CONNECTED) {
+                try {
+                    // Read from the InputStream
+                    int length = socketInputStream.read(bytesBuffer);
+                    String data = new String(bytesBuffer, 0, length);
+                    appendToBuffer(data);
+                } catch (IOException e) {
+                    Log.e(TAG, "disconnected", e);
+                    disconnect();
+                    break;
                 }
             }
             Log.i(TAG, "END connectedThread");
