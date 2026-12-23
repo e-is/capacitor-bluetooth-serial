@@ -22,6 +22,8 @@ import java.util.function.Consumer;
 public class BluetoothSerialService {
     private static final UUID DEFAULT_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final String TAG = "BluetoothSerialService";
+    private static final long BOND_TIMEOUT_MS = 30000;
+    private static final long BOND_POLL_INTERVAL_MS = 200;
 
     private BluetoothAdapter adapter;
     private BluetoothSerialPlugin plugin;
@@ -42,10 +44,53 @@ public class BluetoothSerialService {
     }
 
     private void connect(BluetoothDevice device, boolean secure, BluetoothSerialPlugin serial) {
+        if (secure && !ensureBonded(device)) {
+            Log.w(TAG, "Bonding failed for device " + device.getAddress());
+            serial.connectionFailed();
+            return;
+        }
+
         BluetoothConnection connection = new BluetoothConnection(device, secure, serial);
         connection.start();
 
         connections.put(device.getAddress(), connection);
+    }
+
+    // An unbonded device rejects the RFCOMM socket, so pair first. Returns false if the
+    // bond does not complete (cancelled, failed or timed out).
+    @SuppressLint("MissingPermission")
+    private boolean ensureBonded(BluetoothDevice device) {
+        try {
+            if (device.getBondState() == BluetoothDevice.BOND_BONDED) {
+                return true;
+            }
+            if (device.getBondState() != BluetoothDevice.BOND_BONDING && !device.createBond()) {
+                return false;
+            }
+            long deadline = System.currentTimeMillis() + BOND_TIMEOUT_MS;
+            boolean bondingStarted = false;
+            while (System.currentTimeMillis() < deadline) {
+                int state = device.getBondState();
+                if (state == BluetoothDevice.BOND_BONDED) {
+                    return true;
+                }
+                if (state == BluetoothDevice.BOND_BONDING) {
+                    bondingStarted = true;
+                } else if (bondingStarted) {
+                    return false; // left BONDING without bonding: cancelled or failed
+                }
+                try {
+                    Thread.sleep(BOND_POLL_INTERVAL_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return device.getBondState() == BluetoothDevice.BOND_BONDED;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Bonding failed (missing BLUETOOTH_CONNECT permission or binder died)", e);
+            return false;
+        }
     }
 
     public boolean disconnectAllDevices() {
